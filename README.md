@@ -5,8 +5,10 @@ experiences on top of one shared platform, real RBAC enforced server-side,
 an inventory ledger with idempotent movements, an order/task lifecycle with
 isolated error handling, and an isolated AI assistant/analytics layer.
 
-See `docs/ARCHITECTURE.md` for how it's put together and `docs/DECISIONS.md`
-for judgment calls made where the requirements left something open.
+See `docs/ARCHITECTURE.md` for how it's put together, `docs/DECISIONS.md`
+for judgment calls made where the requirements left something open, and
+`docs/DEPLOYMENT.md` for deploying the API to Railway and the web app to
+Vercel.
 
 ## Stack
 

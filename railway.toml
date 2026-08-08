@@ -1,0 +1,17 @@
+# Deploys the API service. In the Railway dashboard: New Project -> Deploy
+# from GitHub repo -> select this repo. Railway auto-detects this file at
+# the repo root and builds apps/api's Dockerfile with the repo root as
+# build context (required because the API depends on packages/shared).
+# Add PostgreSQL and Redis plugins to the same project — Railway injects
+# their connection env vars automatically (map them to DATABASE_URL /
+# REDIS_URL in the service's Variables tab, see docs/DEPLOYMENT.md).
+
+[build]
+builder = "DOCKERFILE"
+dockerfilePath = "apps/api/Dockerfile"
+
+[deploy]
+healthcheckPath = "/health"
+healthcheckTimeout = 30
+restartPolicyType = "ON_FAILURE"
+restartPolicyMaxRetries = 5
