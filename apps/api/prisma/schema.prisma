@@ -1,0 +1,828 @@
+// Enterprise WMS - Prisma schema
+// Design notes live in /docs/ARCHITECTURE.md and /docs/DECISIONS.md.
+// Conventions: UUID primary keys, explicit FKs + indexes, soft-delete via
+// `isActive`/`deletedAt` where records must be retained for audit history
+// (never hard-delete anything referenced by an audit or inventory ledger).
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// =========================================================================
+// TENANCY / IDENTITY
+// =========================================================================
+
+model Company {
+  id        String   @id @default(uuid())
+  name      String
+  slug      String   @unique
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  users       User[]
+  employees   Employee[]
+  departments Department[]
+  teams       Team[]
+  warehouses  Warehouse[]
+  roles       Role[]
+  products    Product[]
+  categories  Category[]
+  suppliers   Supplier[]
+  orders      Order[]
+  incidents   Incident[]
+  auditLogs   AuditLog[]
+  systemLogs  SystemLog[]
+  devices     Device[]
+  customers   CustomerAccount[]
+
+  @@map("companies")
+}
+
+model User {
+  id                String    @id @default(uuid())
+  companyId         String
+  email             String
+  passwordHash      String
+  isActive          Boolean   @default(true)
+  isSuperAdmin      Boolean   @default(false)
+  mfaEnabled        Boolean   @default(false)
+  mfaSecret         String?
+  lastLoginAt       DateTime?
+  failedLoginCount  Int       @default(0)
+  lockedUntil       DateTime?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  company        Company          @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  employee       Employee?
+  customer       CustomerAccount?
+  userRoles      UserRole[]
+  warehouseAccess UserWarehouseAccess[]
+  sessions       Session[]
+  devices        Device[]         @relation("DeviceOwner")
+  notifications  Notification[]
+  auditLogs      AuditLog[]
+  reportedIncidents Incident[]    @relation("IncidentReporter")
+
+  @@unique([companyId, email])
+  @@index([companyId])
+  @@map("users")
+}
+
+model Role {
+  id          String   @id @default(uuid())
+  companyId   String
+  name        String
+  description String?
+  isSystem    Boolean  @default(false) // seeded system role vs custom company role
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  company         Company          @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  rolePermissions RolePermission[]
+  userRoles       UserRole[]
+
+  @@unique([companyId, name])
+  @@index([companyId])
+  @@map("roles")
+}
+
+model Permission {
+  id          String   @id @default(uuid())
+  code        String   @unique // matches packages/shared PERMISSIONS values
+  description String?
+
+  rolePermissions RolePermission[]
+
+  @@map("permissions")
+}
+
+model RolePermission {
+  roleId       String
+  permissionId String
+
+  role       Role       @relation(fields: [roleId], references: [id], onDelete: Cascade)
+  permission Permission @relation(fields: [permissionId], references: [id], onDelete: Cascade)
+
+  @@id([roleId, permissionId])
+  @@map("role_permissions")
+}
+
+// A user can hold multiple roles (controlled "workspace switching"); the
+// backend always re-validates activeRoleId against this table server-side.
+model UserRole {
+  userId String
+  roleId String
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  role Role @relation(fields: [roleId], references: [id], onDelete: Cascade)
+
+  @@id([userId, roleId])
+  @@map("user_roles")
+}
+
+// Restricts a manager/supervisor's visibility to specific warehouses.
+// Absent for super admins (see all) and irrelevant for single-warehouse staff
+// whose Employee.warehouseId already scopes them.
+model UserWarehouseAccess {
+  userId      String
+  warehouseId String
+
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  warehouse Warehouse @relation(fields: [warehouseId], references: [id], onDelete: Cascade)
+
+  @@id([userId, warehouseId])
+  @@map("user_warehouse_access")
+}
+
+model Department {
+  id        String   @id @default(uuid())
+  companyId String
+  name      String
+  createdAt DateTime @default(now())
+
+  company   Company    @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  employees Employee[]
+  teams     Team[]
+
+  @@unique([companyId, name])
+  @@map("departments")
+}
+
+model Team {
+  id           String  @id @default(uuid())
+  companyId    String
+  departmentId String?
+  name         String
+  supervisorId String? // Employee.id of the supervising employee
+
+  company    Company     @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  department Department? @relation(fields: [departmentId], references: [id])
+  supervisor Employee?   @relation("TeamSupervisor", fields: [supervisorId], references: [id])
+  members    Employee[]  @relation("TeamMembers")
+
+  @@unique([companyId, name])
+  @@map("teams")
+}
+
+model Employee {
+  id           String    @id @default(uuid())
+  companyId    String
+  userId       String    @unique
+  employeeCode String
+  fullName     String
+  departmentId String?
+  teamId       String?
+  warehouseId  String?
+  shift        String? // e.g. "MORNING" / "AFTERNOON" / "NIGHT" - kept free-form, see DECISIONS.md
+  isActive     Boolean   @default(true)
+  hiredAt      DateTime?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  company            Company     @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  user               User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  department         Department? @relation(fields: [departmentId], references: [id])
+  team               Team?       @relation("TeamMembers", fields: [teamId], references: [id])
+  warehouse          Warehouse?  @relation(fields: [warehouseId], references: [id])
+  supervisedTeams    Team[]      @relation("TeamSupervisor")
+  assignedTasks      Task[]      @relation("TaskAssignee")
+
+  @@unique([companyId, employeeCode])
+  @@index([companyId, warehouseId])
+  @@map("employees")
+}
+
+// Customer / external portal identity, kept separate from Employee.
+model CustomerAccount {
+  id            String   @id @default(uuid())
+  companyId     String
+  userId        String   @unique
+  customerCode  String
+  displayName   String
+  billingEmail  String?
+  createdAt     DateTime @default(now())
+
+  company Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  user    User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  orders  Order[]
+
+  @@unique([companyId, customerCode])
+  @@map("customer_accounts")
+}
+
+// =========================================================================
+// DEVICES / SESSIONS
+// =========================================================================
+
+model Device {
+  id          String       @id @default(uuid())
+  companyId   String
+  deviceCode  String // e.g. "PDA-0042"
+  deviceType  String // ANDROID_PDA | TABLET | DESKTOP | MOBILE
+  os          String?
+  appVersion  String?
+  warehouseId String?
+  ownerUserId String?
+  status      String       @default("OFFLINE") // ONLINE | OFFLINE | DISABLED
+  lastSeenAt  DateTime?
+  createdAt   DateTime     @default(now())
+  updatedAt   DateTime     @updatedAt
+
+  company   Company    @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  warehouse Warehouse? @relation(fields: [warehouseId], references: [id])
+  owner     User?      @relation("DeviceOwner", fields: [ownerUserId], references: [id])
+  sessions  Session[]
+
+  @@unique([companyId, deviceCode])
+  @@map("devices")
+}
+
+// Refresh-token backed session. Access tokens are short-lived JWTs that are
+// never persisted; revoking a Session invalidates its refresh chain
+// immediately (used by "force logout" / lost-device flows).
+model Session {
+  id              String    @id @default(uuid())
+  userId          String
+  deviceId        String?
+  refreshTokenHash String
+  ipAddress       String?
+  userAgent       String?
+  activeRoleId    String? // currently selected workspace/role for this session
+  activeWarehouseId String?
+  revokedAt       DateTime?
+  expiresAt       DateTime
+  createdAt       DateTime  @default(now())
+  lastUsedAt      DateTime  @default(now())
+
+  user   User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  device Device? @relation(fields: [deviceId], references: [id])
+
+  @@index([userId])
+  @@map("sessions")
+}
+
+// =========================================================================
+// WAREHOUSE / LOCATIONS
+// =========================================================================
+
+model Warehouse {
+  id        String   @id @default(uuid())
+  companyId String
+  code      String
+  name      String
+  address   String?
+  timezone  String   @default("UTC")
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now())
+
+  company   Company    @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  zones     Zone[]
+  employees Employee[]
+  devices   Device[]
+  inventory Inventory[]
+  orders    Order[]
+  tasks     Task[]
+  incidents Incident[]
+  userAccess UserWarehouseAccess[]
+
+  @@unique([companyId, code])
+  @@map("warehouses")
+}
+
+model Zone {
+  id          String @id @default(uuid())
+  warehouseId String
+  code        String
+  name        String
+
+  warehouse Warehouse  @relation(fields: [warehouseId], references: [id], onDelete: Cascade)
+  locations Location[]
+
+  @@unique([warehouseId, code])
+  @@map("zones")
+}
+
+enum LocationType {
+  AISLE
+  RACK
+  SHELF
+  BIN
+}
+
+// Self-referencing hierarchy: Aisle -> Rack -> Shelf -> Bin under a Zone.
+// Every location (of any type) carries a unique scannable barcode.
+model Location {
+  id           String       @id @default(uuid())
+  zoneId       String
+  parentId     String?
+  type         LocationType
+  code         String // e.g. "A-04-R12-S03-B08"
+  barcode      String       @unique
+  isPickable   Boolean      @default(true)
+  isActive     Boolean      @default(true)
+  createdAt    DateTime     @default(now())
+
+  zone      Zone       @relation(fields: [zoneId], references: [id], onDelete: Cascade)
+  parent    Location?  @relation("LocationHierarchy", fields: [parentId], references: [id])
+  children  Location[] @relation("LocationHierarchy")
+  inventory Inventory[]
+
+  @@unique([zoneId, code])
+  @@index([zoneId])
+  @@map("locations")
+}
+
+// =========================================================================
+// CATALOG
+// =========================================================================
+
+model Category {
+  id        String  @id @default(uuid())
+  companyId String
+  name      String
+  parentId  String?
+
+  company  Company    @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  parent   Category?  @relation("CategoryHierarchy", fields: [parentId], references: [id])
+  children Category[] @relation("CategoryHierarchy")
+  products Product[]
+
+  @@unique([companyId, name])
+  @@map("categories")
+}
+
+model Supplier {
+  id        String  @id @default(uuid())
+  companyId String
+  name      String
+  email     String?
+  phone     String?
+  isActive  Boolean @default(true)
+
+  company  Company   @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  products Product[]
+
+  @@map("suppliers")
+}
+
+model Product {
+  id             String   @id @default(uuid())
+  companyId      String
+  sku            String
+  barcode        String?
+  name           String
+  description    String?
+  categoryId     String?
+  supplierId     String?
+  unitOfMeasure  String   @default("EA")
+  weightKg       Decimal? @db.Decimal(10, 3)
+  widthCm        Decimal? @db.Decimal(10, 2)
+  heightCm       Decimal? @db.Decimal(10, 2)
+  depthCm        Decimal? @db.Decimal(10, 2)
+  minStock       Int      @default(0)
+  maxStock       Int?
+  isActive       Boolean  @default(true)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  company    Company     @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  category   Category?   @relation(fields: [categoryId], references: [id])
+  supplier   Supplier?   @relation(fields: [supplierId], references: [id])
+  inventory  Inventory[]
+  orderItems OrderItem[]
+  movements  InventoryMovement[]
+
+  @@unique([companyId, sku])
+  @@index([companyId, barcode])
+  @@map("products")
+}
+
+// =========================================================================
+// INVENTORY
+// =========================================================================
+
+// One row per (product, location, batch). Quantities are denormalized here
+// for fast reads; InventoryMovement is the append-only source of truth used
+// to reconstruct/reconcile balances (see ARCHITECTURE.md "Inventory ledger").
+model Inventory {
+  id               String    @id @default(uuid())
+  productId        String
+  locationId       String
+  warehouseId      String
+  batchNumber      String?
+  serialNumber     String?
+  expirationDate   DateTime?
+  quantityOnHand   Int       @default(0)
+  quantityReserved Int       @default(0)
+  quantityDamaged  Int       @default(0)
+  updatedAt        DateTime  @updatedAt
+
+  product   Product   @relation(fields: [productId], references: [id], onDelete: Cascade)
+  location  Location  @relation(fields: [locationId], references: [id])
+  warehouse Warehouse @relation(fields: [warehouseId], references: [id])
+
+  @@unique([productId, locationId, batchNumber, serialNumber])
+  @@index([warehouseId, productId])
+  @@map("inventory")
+}
+
+enum InventoryMovementType {
+  RECEIPT
+  PUTAWAY
+  PICK
+  PACK
+  ADJUSTMENT
+  TRANSFER
+  RESERVE
+  RELEASE_RESERVATION
+  RETURN
+  DAMAGE
+  CYCLE_COUNT
+}
+
+// Append-only ledger. Never updated or deleted; every stock-affecting action
+// in the system writes exactly one row here inside the same DB transaction
+// that updates Inventory, so balances can always be reconstructed/audited.
+model InventoryMovement {
+  id             String                 @id @default(uuid())
+  productId      String
+  fromLocationId String?
+  toLocationId   String?
+  warehouseId    String
+  type           InventoryMovementType
+  quantity       Int
+  batchNumber    String?
+  reason         String?
+  referenceType  String? // "ORDER" | "TASK" | "MANUAL" | ...
+  referenceId    String?
+  performedById  String? // Employee.id
+  idempotencyKey String                 @unique // prevents duplicate movements on retry/offline-sync
+  createdAt      DateTime               @default(now())
+
+  product Product @relation(fields: [productId], references: [id])
+
+  @@index([warehouseId, productId])
+  @@index([referenceType, referenceId])
+  @@map("inventory_movements")
+}
+
+// =========================================================================
+// ORDERS
+// =========================================================================
+
+enum OrderStatus {
+  NEW
+  CONFIRMED
+  ALLOCATED
+  PICKING
+  PICKED
+  PACKING
+  PACKED
+  SHIPPING
+  SHIPPED
+  DELIVERED
+  CANCELLED
+  FAILED
+  ON_HOLD
+  RETURNED
+}
+
+model Order {
+  id             String      @id @default(uuid())
+  companyId      String
+  warehouseId    String
+  orderNumber    String
+  customerId     String?
+  status         OrderStatus @default(NEW)
+  priority       Int         @default(0)
+  shippingAddress String?
+  notes          String?
+  createdAt      DateTime    @default(now())
+  updatedAt      DateTime    @updatedAt
+
+  company   Company          @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  warehouse Warehouse        @relation(fields: [warehouseId], references: [id])
+  customer  CustomerAccount? @relation(fields: [customerId], references: [id])
+  items     OrderItem[]
+  tasks     Task[]
+  shipments Shipment[]
+  returns   Return[]
+  statusHistory OrderStatusHistory[]
+
+  @@unique([companyId, orderNumber])
+  @@index([companyId, status])
+  @@map("orders")
+}
+
+model OrderItem {
+  id           String  @id @default(uuid())
+  orderId      String
+  productId    String
+  quantity     Int
+  quantityPicked  Int  @default(0)
+  quantityPacked  Int  @default(0)
+
+  order   Order   @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  product Product @relation(fields: [productId], references: [id])
+
+  @@map("order_items")
+}
+
+// Every status transition is recorded (mirrors into AuditLog too, but this
+// gives a fast per-order timeline without scanning the global audit table).
+model OrderStatusHistory {
+  id        String      @id @default(uuid())
+  orderId   String
+  fromStatus OrderStatus?
+  toStatus  OrderStatus
+  changedById String?
+  createdAt DateTime    @default(now())
+
+  order Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  @@map("order_status_history")
+}
+
+model Shipment {
+  id          String   @id @default(uuid())
+  orderId     String
+  carrier     String?
+  trackingCode String?
+  weightKg    Decimal? @db.Decimal(10, 3)
+  shippedAt   DateTime?
+  deliveredAt DateTime?
+  createdAt   DateTime @default(now())
+
+  order Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  @@map("shipments")
+}
+
+model Return {
+  id        String   @id @default(uuid())
+  orderId   String
+  reason    String?
+  status    String   @default("OPEN")
+  createdAt DateTime @default(now())
+
+  order Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  @@map("returns")
+}
+
+// =========================================================================
+// TASKS
+// =========================================================================
+
+enum TaskType {
+  PICKING
+  PACKING
+  RECEIVING
+  PUTAWAY
+  COUNTING
+  TRANSFER
+  QUALITY_CHECK
+}
+
+enum TaskStatus {
+  PENDING
+  ASSIGNED
+  IN_PROGRESS
+  COMPLETED
+  FAILED
+  CANCELLED
+  BLOCKED
+}
+
+// Generic task envelope shared by every workflow. Specialized detail lives
+// in the *Task 1:1 side-tables below so each workflow can carry its own
+// structured fields without a sparse, ever-growing generic table.
+model Task {
+  id           String     @id @default(uuid())
+  warehouseId  String
+  orderId      String?
+  type         TaskType
+  status       TaskStatus @default(PENDING)
+  priority     Int        @default(0)
+  assigneeId   String?
+  createdById  String?
+  errorMessage String?
+  createdAt    DateTime   @default(now())
+  assignedAt   DateTime?
+  startedAt    DateTime?
+  completedAt  DateTime?
+
+  warehouse Warehouse @relation(fields: [warehouseId], references: [id])
+  order     Order?    @relation(fields: [orderId], references: [id])
+  assignee  Employee? @relation("TaskAssignee", fields: [assigneeId], references: [id])
+
+  pickDetail     PickTask?
+  packDetail     PackTask?
+  receivingDetail ReceivingTask?
+
+  @@index([warehouseId, status])
+  @@index([assigneeId, status])
+  @@map("tasks")
+}
+
+model PickTask {
+  taskId          String  @id
+  orderItemId     String?
+  productId       String?
+  locationId      String?
+  quantityRequested Int
+  quantityPicked  Int     @default(0)
+
+  task Task @relation(fields: [taskId], references: [id], onDelete: Cascade)
+
+  @@map("pick_tasks")
+}
+
+model PackTask {
+  taskId      String  @id
+  packageType String?
+  weightKg    Decimal? @db.Decimal(10, 3)
+  labelUrl    String?
+
+  task Task @relation(fields: [taskId], references: [id], onDelete: Cascade)
+
+  @@map("pack_tasks")
+}
+
+model ReceivingTask {
+  taskId            String  @id
+  purchaseOrderRef  String?
+  supplierId        String?
+  productId         String?
+  quantityExpected  Int?
+  quantityReceived  Int     @default(0)
+  quantityDamaged   Int     @default(0)
+
+  task Task @relation(fields: [taskId], references: [id], onDelete: Cascade)
+
+  @@map("receiving_tasks")
+}
+
+// =========================================================================
+// INCIDENTS / ERROR ISOLATION
+// =========================================================================
+
+enum Severity {
+  LOW
+  MEDIUM
+  HIGH
+  CRITICAL
+}
+
+enum IncidentStatus {
+  OPEN
+  INVESTIGATING
+  MITIGATED
+  RESOLVED
+  CLOSED
+}
+
+model Incident {
+  id             String         @id @default(uuid())
+  companyId      String
+  warehouseId    String?
+  title          String
+  description    String?
+  reportedById   String?
+  department     String?
+  severity       Severity       @default(LOW)
+  status         IncidentStatus @default(OPEN)
+  affectedService String?
+  affectedOrderId String?
+  photoUrl       String?
+  rootCause      String?
+  resolution     String?
+  createdAt      DateTime       @default(now())
+  resolvedAt     DateTime?
+
+  company    Company    @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  warehouse  Warehouse? @relation(fields: [warehouseId], references: [id])
+  reportedBy User?      @relation("IncidentReporter", fields: [reportedById], references: [id])
+
+  @@index([companyId, status])
+  @@map("incidents")
+}
+
+// Structured, queryable application errors (distinct from Incidents, which
+// are operational/human-reported problems). Every uncaught error in the API
+// is written here by the global error handler — see ARCHITECTURE.md.
+model SystemLog {
+  id          String   @id @default(uuid())
+  companyId   String?
+  errorId     String   @unique
+  service     String
+  module      String
+  userId      String?
+  requestId   String?
+  severity    Severity
+  message     String
+  stackTrace  String?
+  statusCode  Int?
+  createdAt   DateTime @default(now())
+
+  company Company? @relation(fields: [companyId], references: [id])
+
+  @@index([severity, createdAt])
+  @@map("system_logs")
+}
+
+// =========================================================================
+// NOTIFICATIONS / AUDIT
+// =========================================================================
+
+model Notification {
+  id        String   @id @default(uuid())
+  userId    String
+  title     String
+  message   String
+  severity  Severity @default(LOW)
+  channel   String   @default("IN_APP") // IN_APP | EMAIL | PUSH
+  readAt    DateTime?
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, readAt])
+  @@map("notifications")
+}
+
+// Immutable. No API route ever exposes update/delete for this model.
+model AuditLog {
+  id         String   @id @default(uuid())
+  companyId  String
+  userId     String?
+  action     String // e.g. "ORDER_STATUS_CHANGE", "INVENTORY_ADJUSTMENT"
+  entityType String
+  entityId   String
+  oldValue   Json?
+  newValue   Json?
+  ipAddress  String?
+  device     String?
+  createdAt  DateTime @default(now())
+
+  company Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  user    User?   @relation(fields: [userId], references: [id])
+
+  @@index([companyId, entityType, entityId])
+  @@index([companyId, createdAt])
+  @@map("audit_logs")
+}
+
+// =========================================================================
+// AI LAYER
+// =========================================================================
+// AI never writes directly to operational tables (orders/inventory/tasks).
+// It reads via the isolated read-service and writes only into these two
+// tables; a human with the right permission must act on a recommendation
+// through the normal authorized API for anything to actually change.
+
+model AiAnalysis {
+  id         String   @id @default(uuid())
+  companyId  String
+  warehouseId String?
+  question   String?
+  summary    String
+  rootCause  String?
+  affectedAreas Json?
+  severity   Severity @default(LOW)
+  createdById String?
+  createdAt  DateTime @default(now())
+
+  @@index([companyId, createdAt])
+  @@map("ai_analysis")
+}
+
+enum AiRecommendationStatus {
+  PENDING
+  ACCEPTED
+  DISMISSED
+}
+
+model AiRecommendation {
+  id          String                  @id @default(uuid())
+  companyId   String
+  warehouseId String?
+  category    String // "STOCK_SHORTAGE" | "PUTAWAY_SUGGESTION" | "STAFFING" | ...
+  title       String
+  description String
+  confidence  Decimal?                @db.Decimal(4, 3)
+  status      AiRecommendationStatus  @default(PENDING)
+  reviewedById String?
+  createdAt   DateTime                @default(now())
+  reviewedAt  DateTime?
+
+  @@index([companyId, status])
+  @@map("ai_recommendations")
+}
