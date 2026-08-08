@@ -58,10 +58,15 @@ branch directly (both support choosing a non-default branch).
 
 1. [vercel.com](https://vercel.com) → **Add New** → **Project** → import
    `anouar90ess/trepolaa`.
-2. **Root Directory**: set to `apps/web` (Configure Project → Root
-   Directory → Edit). Vercel still runs `npm install` from the repo root
-   because it detects the npm workspaces setup, which also builds
-   `packages/shared` via its `postinstall` script — no extra config needed.
+2. **Before clicking Deploy**, open **Configure Project** and set **Root
+   Directory** to `apps/web` (Edit → select/type `apps/web` → Continue).
+   **This step is easy to miss** if you deploy straight from Vercel's
+   "import suggestions" quick-deploy banner instead of the full import
+   screen — see Troubleshooting below if you already hit this. Vercel
+   still runs `npm install` from the repo root because it detects the npm
+   workspaces setup, which also builds `packages/shared` and generates the
+   Prisma client via the root `postinstall` script — no extra config needed
+   for that part.
 3. Framework preset: Next.js (auto-detected).
 4. **Environment Variables**:
 
@@ -80,6 +85,35 @@ Open the Vercel URL → `/login` → sign in with a seeded demo account (see
 `README.md` for the list, e.g. `manager@acme.test` / `Passw0rd!`) → you
 should land on the role-specific dashboard with live data from the
 Railway API.
+
+## Troubleshooting
+
+### Build fails with `npm error path /vercel/path0/apps/api`
+
+The build log shows `tsc` errors inside `apps/api` (e.g. `Module
+"@prisma/client" has no exported member 'OrderStatus'`) even though you're
+only trying to deploy the web app. This means Vercel's **Root Directory**
+is still the repo root, not `apps/web` — it ran the root `npm run build`
+script, which builds `packages/shared` *and* `apps/api` *and* `apps/web`
+together (that combined script is meant for local `npm run build`
+sanity-checks and CI, not for a Vercel deploy). This happens most often
+when a project was created by clicking "Deploy" from Vercel's quick
+import-suggestions banner instead of going through the full **Configure
+Project** screen.
+
+Fix without recreating the project:
+
+1. Project → **Settings** → **General** → **Root Directory** → **Edit** →
+   set to `apps/web` → **Save**.
+2. **Deployments** tab → open the latest (failed) deployment → **⋯** menu
+   → **Redeploy**.
+
+The `@prisma/client` "has no exported member" errors specifically were
+also a real gap this repo has since fixed: the root `postinstall` script
+now runs `prisma generate` in addition to building `packages/shared`, so
+`apps/api`'s TypeScript build no longer depends on someone having run
+`prisma generate` manually first. Pull the latest `main`/branch before
+retrying if your clone predates that fix.
 
 ## Notes
 
